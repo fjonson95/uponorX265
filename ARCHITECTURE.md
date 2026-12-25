@@ -25,7 +25,7 @@ Home Assistant custom integration that connects to an **Uponor Smatrix Pulse** g
 There are three links between Home Assistant and a thermostat, and they fail differently.
 
 - **Home Assistant → R-208.** A poll gets no usable answer (`UponorJnap.post()` has spent its retries). Entities keep their last values for `UNAVAILABLE_THRESHOLD`, then go unavailable and the gateway status sensor shows **Offline**. A dispatcher update is pushed on every failed poll as well, because entities are push-updated and would otherwise never re-read `available` during an outage. Logged once as a warning when the entities go unavailable and once at info level, with its duration, when it ends; a failed poll that the next one makes up for (one every few hours on a healthy system) is only debug. An outage that lasts `REPAIR_DELAY` (10 min) raises an error-level repair, withdrawn by the next answer. Polling just carries on: the entry used to reload itself after `UNAVAILABLE_THRESHOLD`, which could not help - the JNAP client holds only the address and Home Assistant's shared HTTP session, and a gateway that moves to a new address is followed by DHCP discovery - and because the reload discarded the state behind its own `RELOAD_COOLDOWN`, it repeated every two minutes for as long as the gateway was gone, rewriting every entity and withdrawing open repairs each time. A first setup with nothing cached raises `ConfigEntryNotReady` instead when the gateway does not answer, so Home Assistant retries it. Pulling the R-208's cable to the controller lands here too, not in the next case: the R-208 is powered through that cable (Wave Pulse, observed), so it simply goes off.
-- **R-208 → controller.** The gateway answers normally but reports `cust_controller_1_lost` (it has lost the controller it is attached to) or `sys_controller_N_lost` (a sub-controller has dropped off). Everything relayed from that side is then a placeholder - room temperatures arrive as 32767, which used to read as "API error" on every thermostat (issue #40). The gateway status shows *Communication failure with main controller*, the affected controller and thermostat status sensors show *No contact with controller*, and every other entity of those thermostats/controllers is unavailable until it recovers. Also logged once each way. A loss that lasts `REPAIR_DELAY`, timed from when it was first seen so a gateway outage in between does not restart the clock, raises a repair: error level for the main controller (nothing can be read or changed), warning level naming the controller for a sub-controller. The #40 reports cleared within a few minutes and stay below it. Polling frequency has no bearing on this flag; it is the R-208's own view.
+- **R-208 → controller.** The gateway answers normally but reports `cust_controller_1_lost` (it has lost the controller it is attached to) or `sys_controller_N_lost` (a sub-controller has dropped off). Everything relayed from that side is then a placeholder - room temperatures arrive as 32767, which used to read as "API error" on every thermostat (issue #40). The gateway status shows *Communication failure with main controller*, the affected controller and thermostat status sensors show *No contact with controller*, and every other entity of those thermostats/controllers is unavailable until it recovers. Also logged once each way. A loss that lasts `REPAIR_DELAY`, timed from when it was first seen so a gateway outage in between does not restart the clock, raises a repair: error level for the main controller (nothing can be read or changed), warning level naming the controller for a sub-controller. The #40 reports cleared within a few minutes and stay below it. Polling frequency has no bearing on this flag; it is the R-208's own view. Separately, a single poll can return room/average temperature `32767` while those lost flags stay clear (issue #44): the last valid Celsius reading is kept for `INVALID_TEMP_HOLD_POLLS` consecutive bad polls, then status falls through to *No temperature reading* (`api_error`).
 - **Controller → thermostat.** The controller stops hearing from one thermostat - a flat battery, a thermostat out of range, or one that has hung (a T-169 knocked off the wall did, with its e-ink display still showing the last reading). Measured on a Wave Pulse system by pulling a battery while polling every 30 s: for about an hour nothing changes and the gateway keeps relaying the last room temperature and humidity it received; then `C?_T?_stat_rf_error`, `_stat_cb_fallbk_heatalarm` and `_stat_cb_actuator` go to 1 in the same poll, and the controller runs the room on a fixed fallback cycle (about 13 min on, 7 off) instead of regulating it, while `_ufh_pwm_output` stays frozen. All three clear in the first poll after the thermostat reports again. While `_stat_rf_error` is set, the thermostat's room temperature, humidity and floor temperature sensors are unavailable (they would otherwise draw a believable flat line - one room did for four days, unnoticed), the climate entity stays available but without a current temperature or humidity (the setpoint lives in the controller, which is still driving the room) and with `fallback_mode` true, and the status sensor shows *No contact with thermostat* (state key `rf_sensor_error`, unchanged). Logged once each way, and raised as a non-fixable repair in Settings → Repairs, withdrawn when the thermostat is back or the entry unloads. The repair text depends on the series: Wave Pulse thermostats are wireless and get battery and range advice, Base Pulse ones are wired and get cable advice, and an unresolved series gets wording that fits either. Only the Wave behaviour has been observed; whether a wired Base thermostat raises the same flag is unknown. `_stat_rf_low_sig_warning` is shown as *Weak radio signal*, below every real error. `_stat_battery_error` is a separate battery binary sensor on Wave thermostats (on = low), the kind Home Assistant's *Battery became low* trigger reads; it goes unavailable along with the readings, and has not yet been seen set on real hardware, so how early it warns is unknown.
 
 Processing a response that did arrive (metadata cache, registry reconciliation) is kept out of the failure path: an error there is logged with its traceback but does not count as the gateway being unreachable.
@@ -120,18 +120,20 @@ One file per HA domain; each reads `hass.data[unique_id]` for the state_proxy + 
 | [switch.py](custom_components/uponorx265/switch.py) | Away, cool mode, HA override (dial thermostats), auto-update, bypass (installer mode) |
 | [select.py](custom_components/uponorx265/select.py) | Relay configuration and pump management (writable, installer mode) |
 | [number.py](custom_components/uponorx265/number.py) | Floor temperature limits (writable, installer mode) |
-| [config_flow.py](custom_components/uponorx265/config_flow.py) | Setup wizard + options flow (host, controller names, room names, feature toggles) |
+| [config_flow.py](custom_components/uponorx265/config_flow.py) | Setup wizard (host, controller names, room names, feature toggles) + options flow (host, feature toggles, T-144/T-145 per Base dial) |
 
 ---
 
 ## Testing
 
-A `pytest` suite lives under [tests/](tests/), using `pytest-homeassistant-custom-component` for a real (in-memory) `hass` instance — the JNAP client is always mocked, no real network calls are made. Run with:
+A `pytest` suite lives under [tests/](tests/), using Home Assistant's own `pytest-homeassistant` package for a real (in-memory) `hass` instance — the JNAP client is always mocked, no real network calls are made. Run with:
 
 ```
 pip install -r requirements_test.txt
 pytest tests/ -v
 ```
+
+`requirements_test.txt` leaves `pytest-homeassistant` unpinned, and each of its releases pins the matching `homeassistant`, so a fresh install and the nightly CI run always test the newest HA. A second CI job runs the suite on HA 2026.8 to cover the compat fallbacks; see [tests/README.md](tests/README.md).
 
 `tests/helpers.py` provides `make_state_proxy()`, which builds a `UponorStateProxy` backed by a mocked `UponorJnap` client and a `hass`-backed `Store`, and `thermostat_data()` for constructing raw `_data` entries at a given setpoint/limits.
 
@@ -145,7 +147,9 @@ The suite is weighted towards regression coverage for bugs found during review r
 | [test_device_registration.py](tests/test_device_registration.py) | Gateway/controller devices exist before platform setup, regardless of `CONF_CREATE_CONTROLLERS` |
 | [test_gateway_device_migration.py](tests/test_gateway_device_migration.py) | The gateway device migration finds the old device structurally, including after host-id drift |
 | [test_bypass_max_two.py](tests/test_bypass_max_two.py) | The max-2-bypass-zones-per-controller business rule, and that it's per-controller not global |
-| [test_thermostat_model_detection.py](tests/test_thermostat_model_detection.py) | The `hwid`/serial-prefix model detection heuristic and its cache fallback |
+| [test_thermostat_model_detection.py](tests/test_thermostat_model_detection.py) | Model lookup by series and hardware type, the dial check, and the signature cache behind both (placeholders neither used nor cached) |
+| [test_dial_model_options.py](tests/test_dial_model_options.py) | Picking T-144 or T-145 per Base dial in the options flow: shown on the device, kept by serial number, no effect on control |
+| [test_dial_detection_setup.py](tests/test_dial_detection_setup.py) | Issue #45 through real setup: a cache from 1.1.12 or earlier labelling a T-247 as a dial no longer blocks its setpoint, and a real dial still needs "HA controlled" |
 | [test_installer_mode_entity_cleanup.py](tests/test_installer_mode_entity_cleanup.py) | Toggling `installer_settings` removes the read-only/writable twin it replaces, scoped to its own config entry |
 | [test_installer_mode_setup_flow.py](tests/test_installer_mode_setup_flow.py) | The same, end to end through real platform setup — the restore pass depends on `async_forward_entry_setups()` having registered the replacement by the time it returns |
 | [test_floor_limits.py](tests/test_floor_limits.py) | The floor temperature limits: decoded like every other temperature, created only for a thermostat with a floor probe, sensors or numbers by installer mode, and a write refused when it would cross the other limit |
@@ -153,13 +157,13 @@ The suite is weighted towards regression coverage for bugs found during review r
 | [test_thermostat_contact.py](tests/test_thermostat_contact.py) | A controller losing contact with one thermostat: its repeated readings go unavailable while the climate entity stays, logged once each way, a repair worded for wireless, wired or unknown systems, and ignored while the controller itself is lost |
 | [test_battery.py](tests/test_battery.py) | The low-battery binary sensor: one per Wave thermostat and none on wired Base systems, built from the cache before the first poll (falling back on the cached model for a cache older than the battery list), following `_stat_battery_error`, and unavailable while the gateway or the thermostat is out of contact |
 
-Note on the storage-race test specifically: `pytest-homeassistant-custom-component`'s mocked `Store.async_save` never actually suspends (no executor read, no disk write), so without an explicit forced yield point (`asyncio.sleep(0)` injected into the mock) the test can pass "by accident" on platforms/schedulers where the mocked coroutines happen to run to completion sequentially anyway — masking a regression instead of catching it. The injected yield point makes the test deterministic regardless of platform.
+Note on the storage-race test specifically: the test harness's mocked storage never actually suspends (no executor read, no disk write), so without an explicit forced yield point (`asyncio.sleep(0)` injected into the mock) the test can pass "by accident" on platforms/schedulers where the mocked coroutines happen to run to completion sequentially anyway — masking a regression instead of catching it. The injected yield point makes the test deterministic regardless of platform.
 
-Windows-specific: `tests/conftest.py` neutralises `pytest_socket.disable_socket()`, which `pytest-homeassistant-custom-component` calls unconditionally before every test. On Windows, asyncio's event loop needs a real socketpair for its internal self-pipe, so blocking all sockets breaks fixture setup before any test code runs; since no test here makes real network calls anyway, this is safe to disable rather than fight.
+Windows-specific: `tests/conftest.py` neutralises `pytest_socket.disable_socket()`, which the Home Assistant pytest plugin calls unconditionally before every test. On Windows, asyncio's event loop needs a real socketpair for its internal self-pipe, so blocking all sockets breaks fixture setup before any test code runs; since no test here makes real network calls anyway, this is safe to disable rather than fight.
 
 ## Functionality
 
-**Core function:** every physical thermostat becomes a `climate` entity with a target temperature, current temperature/humidity, HVAC mode (Heat/Cool + Off), and presets. Dial thermostats (T-144/T-145) require "HA controlled" mode (local override) before HA can control the setpoint.
+**Core function:** every physical thermostat becomes a `climate` entity with a target temperature, current temperature/humidity, HVAC mode (Heat/Cool + Off), and presets. Dial thermostats (T-144/T-145/T-165) require "HA controlled" mode (local override) before HA can control the setpoint.
 
 **Two-tier feature model**, driven by flags in the config entry:
 - `controller_io` → creates relay/IO sensors per controller (pump relay, boiler demand)
@@ -1586,7 +1590,7 @@ cust_C1_T1_Custom_Eco_Profile: '1'
 
 ## Supported hardware
 
-The integration supports the **Uponor Smatrix Wave Pulse (X-265)** and **Uponor Smatrix Base Pulse (X-245)** systems. The controller (X-265/X-245) is the gateway the integration speaks JNAP with. The thermostats become `climate` entities in HA; the dial models T-144/T-145 (see [const.py](custom_components/uponorx265/const.py) `DIAL_THERMOSTAT_MODELS`) require "HA controlled" mode for remote setpoint control.
+The integration supports the **Uponor Smatrix Wave Pulse (X-265)** and **Uponor Smatrix Base Pulse (X-245)** systems. The controller (X-265/X-245) is the gateway the integration speaks JNAP with. The thermostats become `climate` entities in HA; the dial models T-144/T-145/T-165 (see [Thermostat model identification](#thermostat-model-identification)) require "HA controlled" mode for remote setpoint control.
 
 ### Uponor Smatrix Wave Pulse (X-265)
 
@@ -1639,31 +1643,46 @@ series, then read the thermostat's own hardware type within it.
 2. Failing that, `C?_hardware_type`: `1` → Wave, `0` → Base. Agrees with the firmware name on
    every system observed.
 
-**Step 2 — the model** (`_detect_thermostat_model()`), keyed on `(series, C?_T?_hw_type)`:
+**Step 2 — the model** (`get_thermostat_model()`), keyed on `(series, C?_T?_hw_type)` in
+[const.py](custom_components/uponorx265/const.py) `THERMOSTAT_MODELS`:
 
-| series | `hw_type` | model | evidence |
-|---|---|---|---|
-| Wave | `7` | T-169 | owner-confirmed, [issue #36](https://github.com/dave-code-ruiz/uponorX265/issues/36) (16 units); second Wave system in `homey-uponor` `examples/output_3.json` |
-| Base | `3` | T-146 | `homey-uponor` `examples/output_1.json`; matches the owner-confirmed T-146 profile in [issue #29](https://github.com/dave-code-ruiz/uponorX265/issues/29) |
+| `hw_type` | Base | Wave |
+|---|---|---|
+| `0` | T-144/T-145 | T-165 |
+| `1` | T-143 | T-163 |
+| `2` | T-141 | T-161 |
+| `3` | T-146 | T-166 |
+| `4` | T-147 | T-167 |
+| `6` | T-148 | T-168 |
+| `7` | T-149 | T-169 |
+| `8` | T-247 | T-267 |
 
-`thermostat_type == 0` is the dial family. T-144 and T-145 share both `thermostat_type` and
-`hw_type`, so the serial number is still the only thing separating them: prefix `269` with last
-digit `1` = T-144, everything else on a **Base** system = T-145 (the same thing Uponor's own app
-appears to do when it cannot tell). That rule is field-confirmed on Base units only, so it is not
-applied to a Wave system — a Wave dial (T-165) has never been observed and reports no model
-rather than borrowing a Base label.
+This is the table Uponor's own app uses (Smatrix Pulse 2 for Android, 1.0.5); it is not
+documented by Uponor. Confirmed on real systems so far: Wave `7`
+([issue #36](https://github.com/dave-code-ruiz/uponorX265/issues/36)), Base `0` and `3`
+([issue #29](https://github.com/dave-code-ruiz/uponorX265/issues/29)), and Base `7` and `8`
+([issue #45](https://github.com/dave-code-ruiz/uponorX265/issues/45)).
 
-**Anything not in the table returns `None`.** A device with no model shown is strictly better
-than one confidently mislabelled: before this, every `thermostat_type == 2` unit on every system
-was reported as T-146, including sixteen T-169s. Unrecognised units are logged at DEBUG with
-their full signature (series, `thermostat_type`, `hw_type`, serial prefix, capability flags) so
-they can be reported and mapped. `dump_hardware_info` exposes the same fields as a service
-response.
+T-144 (recessed) and T-145 (surface-mounted) report the same values, and the app calls both T-145.
+The serial number does not separate them either: prefix `2691` was once taken to mean T-144, but
+two owners have a T-145 with it. The user can pick one per dial in the options flow; the pick is
+stored in the config entry by serial number (`dial_models`), applies only while the unit is detected
+as a Base dial, and changes nothing but the model shown. **Anything not in the table returns `None`**: no model is better
+than a wrong one. Such units are logged at DEBUG with their signature, and `dump_hardware_info`
+exposes the same fields.
 
-> **These codes are not documented by Uponor.** The table is derived from field data across five
-> systems; no public source maps them. Two combinations are pinned by owner confirmation, and the
-> RH-bearing Base models (T-148/T-149) and the remaining Wave models (T-165/T-166/T-168) have
-> never been observed and are deliberately absent.
+**Dial or not** (`requires_local_override()`) is decided separately, by `thermostat_type == 0` with
+`hw_type` `0`, `1` (the public model, whose dial is under the cover) or missing. It never depends on
+the model label, because a wrong answer makes Home Assistant refuse to set the temperature. The
+climate entity asks on every use rather than once when it is created.
+
+**What is cached** is the raw signature (`series`, `thermostat_type`, `hw_type`), never a label.
+1.1.12 and earlier cached labels and kept them for good once live detection returned nothing, so
+units mislabelled as dials stayed that way across restarts (issue #45). The first start after
+updating from such a version waits for one poll before building entities; if it fails, setup carries
+on from the cache and the next poll corrects it. A signature is not cached, and the cached one is
+preferred, while the controller or the thermostat is out of contact or the thermostat's
+`sw_version` is `0`: a slot that has not been heard from is all zeros, which otherwise reads as a dial.
 
 Model detection is **not** keyed on humidity or floor-temperature readings. `has_humidity_sensor()`
 is `C?_T?_rh != 0` and `has_floor_temperature()` is `C?_T?_external_temperature != 32767` — both
